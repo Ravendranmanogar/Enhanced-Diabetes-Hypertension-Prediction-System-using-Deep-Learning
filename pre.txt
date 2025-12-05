@@ -1,0 +1,208 @@
+import os
+import io
+import numpy as np
+from flask import Flask, request, jsonify, send_file
+from flask_cors import CORS
+import tensorflow as tf
+from PIL import Image, ImageDraw, ImageEnhance
+
+app = Flask(__name__)
+CORS(app)
+
+# ---------------- CONFIGURATION ----------------
+# Segmentation model (U-Net on DRIVE)
+SEG_MODEL_PATH = "model.h5"
+
+# Multi-label disease model you trained in Colab
+# (output order: [Normal, Diabetes, Hypertension])
+DISEASE_MODEL_PATH = "dhn_multilabel_model_v2.h5"
+
+IMG_SIZE_SEG = (256, 256)   # for U-Net
+IMG_SIZE_DISEASE = (224, 224)  # for MobileNetV2
+
+# ---------------- LOAD MODELS ------------------
+print("⏳ Loading AI models...")
+
+seg_model = None
+disease_model = None
+
+if os.path.exists(SEG_MODEL_PATH):
+    seg_model = tf.keras.models.load_model(SEG_MODEL_PATH)
+    print("✅ Segmentation model loaded.")
+else:
+    print("⚠ Segmentation model NOT found, segmentation will be skipped.")
+
+if os.path.exists(DISEASE_MODEL_PATH):
+    disease_model = tf.keras.models.load_model(DISEASE_MODEL_PATH)
+    print("✅ Disease prediction model loaded.")
+else:
+    print("❌ Disease model NOT found. Put dhn_multilabel_model.h5 next to app.py.")
+
+# ---------------- PREPROCESSING ---------------
+def preprocess_for_segmentation(image: Image.Image) -> np.ndarray:
+    """Prepare image for U-Net vessel segmentation."""
+    img = image.convert("RGB").resize(IMG_SIZE_SEG)
+    enhancer = ImageEnhance.Contrast(img)
+    img = enhancer.enhance(3.0)
+    img_arr = np.array(img) / 255.0
+    return np.expand_dims(img_arr, axis=0)
+
+def preprocess_for_disease(image: Image.Image) -> np.ndarray:
+    """Prepare image for MobileNetV2 disease prediction."""
+    img = image.convert("RGB").resize(IMG_SIZE_DISEASE)
+    img_arr = np.array(img) / 255.0
+    return np.expand_dims(img_arr, axis=0)
+
+# ---------------- MAIN ENDPOINT ---------------
+@app.route("/analyze", methods=["POST"])
+def analyze():
+    # Basic checks
+    if disease_model is None:
+        return jsonify({"error": "Disease model not loaded"}), 500
+
+    if "file" not in request.files:
+        return jsonify({"error": "No file uploaded"}), 400
+
+    try:
+        file = request.files["file"]
+        original_image = Image.open(file.stream)
+
+        # ---------- 1) SEGMENTATION (optional) ----------
+        if seg_model is not None:
+            seg_input = preprocess_for_segmentation(original_image)
+            seg_pred = seg_model.predict(seg_input)[0]  # shape (256, 256, 1) or (256, 256)
+            seg_pred = np.squeeze(seg_pred)
+
+            # Nice visualization (gamma)
+            visual_map = np.power(seg_pred, 0.5)
+            visual_img = (visual_map * 255).astype(np.uint8)
+
+            # Vessel density as simple biomarker
+            binary_mask = (seg_pred > 0.25).astype(np.uint8)
+            density = (np.sum(binary_mask) / (IMG_SIZE_SEG[0] * IMG_SIZE_SEG[1])) * 100
+        else:
+            # If no segmentation model, just use resized original
+            img_resized = original_image.convert("RGB").resize(IMG_SIZE_SEG)
+            visual_img = np.array(img_resized)
+            density = None
+
+        # ---------- 2) DISEASE PREDICTION (multi-label) ----------
+        disease_input = preprocess_for_disease(original_image)
+        disease_pred = disease_model.predict(disease_input)[0]  # [pN, pD, pH]
+
+        p_normal, p_diab, p_hyper = disease_pred
+        print("\n--- RAW PROBABILITIES [N, D, H] ---")
+        print(f"Normal      : {p_normal*100:.2f}%")
+        print(f"Diabetes    : {p_diab*100:.2f}%")
+        print(f"Hypertension: {p_hyper*100:.2f}%")
+        print("-----------------------------------\n")
+
+        # CLASS_NAMES = ["Normal", "Diabetes", "Hypertension"]
+        # probs = [p_normal, p_diab, p_hyper]
+
+        # # Multi-label logic: choose all labels above threshold
+        # THRESHOLD = 0.5
+        # positive_labels = [
+        #     (name, prob) for name, prob in zip(CLASS_NAMES, probs) if prob >= THRESHOLD
+        # ]
+        CLASS_NAMES = ["Normal", "Diabetes", "Hypertension"]
+        probs = [p_normal, p_diab, p_hyper]
+
+        # Different thresholds per disease
+                # THRESHOLD_NORMAL = 0.5
+                # THRESHOLD_DIAB   = 0.5
+                # THRESHOLD_HYPER  = 0.35   # slightly lower to catch more H
+
+                # positive_labels = []
+                # for name, prob in zip(CLASS_NAMES, probs):
+                #     if name == "Normal" and prob >= THRESHOLD_NORMAL:
+                #         positive_labels.append((name, prob))
+                #     elif name == "Diabetes" and prob >= THRESHOLD_DIAB:
+                #         positive_labels.append((name, prob))
+                #     elif name == "Hypertension" and prob >= THRESHOLD_HYPER:
+                #         positive_labels.append((name, prob))
+
+                # if not positive_labels:
+                #     # If nothing passes threshold, fall back to the max probability
+                #     max_idx = int(np.argmax(probs))
+                #     positive_labels = [(CLASS_NAMES[max_idx], probs[max_idx])]
+        # Different thresholds per disease
+        # Different thresholds per disease
+        THRESHOLD_NORMAL = 0.60   # need to be quite sure it's normal
+        THRESHOLD_DIAB   = 0.30   # more sensitive
+        THRESHOLD_HYPER  = 0.30   # more sensitive to H
+
+        positive_labels = []
+        # ---- Special case: values are close -> treat as co-existing disease ----
+        if len(positive_labels) == 1:
+            d = p_diab
+            h = p_hyper
+            # If D and H are very close (difference <= 5%) we include both
+            if abs(d - h) <= 0.05 and (d > 0.25 and h > 0.25):
+                positive_labels = [("Diabetes", d), ("Hypertension", h)]
+
+        if p_normal >= THRESHOLD_NORMAL:
+            positive_labels.append(("Normal", p_normal))
+
+        if p_diab >= THRESHOLD_DIAB:
+            positive_labels.append(("Diabetes", p_diab))
+
+        if p_hyper >= THRESHOLD_HYPER:
+            positive_labels.append(("Hypertension", p_hyper))
+
+        # Fallback ONLY if model is very uncertain for all
+        if not positive_labels:
+            if max(probs) < 0.3:
+                # really uncertain case
+                positive_labels = [("Uncertain – low confidence", max(probs))]
+            else:
+                # pick the highest one
+                max_idx = int(np.argmax(probs))
+                positive_labels = [(CLASS_NAMES[max_idx], probs[max_idx])]
+        # Build diagnosis text, e.g. "Diabetes (83.2%) | Hypertension (76.4%)"
+        diagnosis_lines = []
+        for name, prob in positive_labels:
+            diagnosis_lines.append(f"{name}: {prob*100:.1f}%")
+        diagnosis_text = " | ".join(diagnosis_lines)
+
+        # Color: green if only Normal, otherwise red
+        if len(positive_labels) == 1 and positive_labels[0][0] == "Normal":
+            color = "#00ff00"  # green
+        else:
+            color = "#ff3333"  # red
+
+        # ---------- 3) CREATE RESULT IMAGE ----------
+        # use vessel mask (or resized original) as background
+        if visual_img.ndim == 2:
+            result_img = Image.fromarray(visual_img, mode="L").convert("RGB")
+        else:
+            result_img = Image.fromarray(visual_img).convert("RGB")
+
+        draw = ImageDraw.Draw(result_img)
+
+        # Build overlay text
+        lines = [f"Diagnosis:", diagnosis_text]
+        if density is not None:
+            lines.append(f"Vessel Density: {density:.2f}%")
+        final_text = "\n".join(lines)
+
+        # Draw text box
+        box_width = 310
+        box_height = 70 if density is not None else 55
+        draw.rectangle([(5, 5), (5 + box_width, 5 + box_height)], fill="black", outline="white")
+        draw.text((10, 10), final_text, fill=color)
+
+        # ---------- 4) RETURN IMAGE TO FRONTEND ----------
+        img_io = io.BytesIO()
+        result_img.save(img_io, format="PNG")
+        img_io.seek(0)
+        return send_file(img_io, mimetype="image/png")
+
+    except Exception as e:
+        print("SERVER ERROR:", e)
+        return jsonify({"error": str(e)}), 500
+
+# ---------------- RUN APP ----------------------
+if __name__ == "__main__":
+    # Access at http://127.0.0.1:5000/analyze from your index.html
+    app.run(port=5000, debug=True)

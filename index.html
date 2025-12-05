@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI on the Eye - Disease Prediction</title>
+    <style>
+        /* Modern, Clean CSS for a Final Year Project */
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #f0f2f5;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            margin: 0;
+        }
+
+        .container {
+            background: white;
+            padding: 40px;
+            border-radius: 15px;
+            box-shadow: 0 10px 25px rgba(0,0,0,0.1);
+            text-align: center;
+            width: 90%;
+            max-width: 500px;
+        }
+
+        h1 {
+            color: #2c3e50;
+            margin-bottom: 10px;
+        }
+
+        p.subtitle {
+            color: #7f8c8d;
+            margin-bottom: 30px;
+        }
+
+        .upload-box {
+            border: 2px dashed #3498db;
+            padding: 30px;
+            border-radius: 10px;
+            background-color: #f8fbff;
+            margin-bottom: 20px;
+            transition: 0.3s;
+        }
+
+        .upload-box:hover {
+            background-color: #eef6ff;
+            border-color: #2980b9;
+        }
+
+        input[type="file"] {
+            display: none;
+        }
+
+        .custom-file-upload {
+            display: inline-block;
+            padding: 10px 20px;
+            cursor: pointer;
+            background-color: #3498db;
+            color: white;
+            border-radius: 5px;
+            font-weight: bold;
+        }
+
+        button.analyze-btn {
+            background-color: #27ae60;
+            color: white;
+            border: none;
+            padding: 15px 30px;
+            font-size: 18px;
+            border-radius: 8px;
+            cursor: pointer;
+            width: 100%;
+            transition: 0.3s;
+        }
+
+        button.analyze-btn:hover {
+            background-color: #219150;
+        }
+
+        #result-container {
+            margin-top: 30px;
+            display: none; /* Hidden by default */
+        }
+
+        img#resultImage {
+            max-width: 100%;
+            border-radius: 10px;
+            border: 4px solid #34495e;
+            box-shadow: 0 5px 15px rgba(0,0,0,0.2);
+        }
+
+        #loading {
+            display: none;
+            color: #e67e22;
+            font-weight: bold;
+            margin-top: 15px;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="container">
+        <h1>👁️ AI on the Eye</h1>
+        <p class="subtitle">Diabetes & Hypertension Prediction System</p>
+
+        <div class="upload-box">
+            <label for="fileInput" class="custom-file-upload">
+                📂 Choose Retinal Image
+            </label>
+            <input type="file" id="fileInput" accept="image/*" onchange="previewFile()">
+            <p id="fileName" style="margin-top: 10px; color: #555;">No file selected</p>
+        </div>
+
+        <button class="analyze-btn" onclick="analyzeImage()">🔍 Analyze & Predict</button>
+
+        <div id="loading">
+            ⏳ Processing... Please wait while our AI analyzes the vessels...
+        </div>
+
+        <div id="result-container">
+            <h3>Analysis Result:</h3>
+            <img id="resultImage" src="" alt="Result will appear here">
+            <p style="margin-top: 10px; font-size: 0.9em; color: #666;">
+                * Green text = Normal<br>
+                * Red text = Disease Detected
+            </p>
+        </div>
+    </div>
+
+    <script>
+        // 1. Show the selected file name
+        function previewFile() {
+            const input = document.getElementById('fileInput');
+            const nameDisplay = document.getElementById('fileName');
+            if (input.files.length > 0) {
+                nameDisplay.innerText = "Selected: " + input.files[0].name;
+            }
+        }
+
+        // 2. Send image to Python Backend
+        async function analyzeImage() {
+            const fileInput = document.getElementById('fileInput');
+            const resultContainer = document.getElementById('result-container');
+            const resultImg = document.getElementById('resultImage');
+            const loading = document.getElementById('loading');
+
+            if (fileInput.files.length === 0) {
+                alert("Please select an image first!");
+                return;
+            }
+
+            // Show loading, hide old result
+            loading.style.display = "block";
+            resultContainer.style.display = "none";
+
+            const formData = new FormData();
+            formData.append("file", fileInput.files[0]);
+
+            try {
+                // Send to Flask (Make sure app.py is running!)
+                const response = await fetch("http://127.0.0.1:5000/analyze", {
+                    method: "POST",
+                    body: formData
+                });
+
+                if (response.ok) {
+                    const blob = await response.blob();
+                    const imageUrl = URL.createObjectURL(blob);
+                    
+                    // Show result
+                    resultImg.src = imageUrl;
+                    resultContainer.style.display = "block";
+                } else {
+                    alert("Error from Server: " + response.statusText);
+                }
+            } catch (error) {
+                console.error(error);
+                alert("Could not connect to Python! \n\nMake sure you ran 'python app.py' in your terminal.");
+            } finally {
+                loading.style.display = "none";
+            }
+        }
+    </script>
+
+</body>
+</html>
